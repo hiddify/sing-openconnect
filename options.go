@@ -124,4 +124,7 @@ type ClientOptions struct {
 	ProxiedDialer                  bool
 	Logger                         logger.ContextLogger
 	OnTunnelConfiguration          func(event TunnelConfigurationEvent) error
+
+	// CamouflageSecret is the camouflage_secret of an ocserv, sent in the query of every request to Server.
+	CamouflageSecret string
 }

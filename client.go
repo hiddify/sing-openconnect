@@ -108,6 +108,9 @@ func NewClient(options ClientOptions) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
+	if options.CamouflageSecret != "" {
+		network.camouflage = &camouflage{serverURL: serverURL, secret: options.CamouflageSecret}
+	}
 	frontend, err := newFlavorFrontend(options, serverURL, network)
 	if err != nil {
 		return nil, err
@@ -137,6 +140,15 @@ func validateClientOptions(options ClientOptions) error {
 	} {
 		if strings.ContainsAny(value, "\x00\r\n") {
 			return E.New(name, " contains an invalid protocol character")
+		}
+	}
+	if options.CamouflageSecret != "" {
+		if options.Flavor != FlavorAnyConnect {
+			return E.New("camouflage secret is only for the ", FlavorAnyConnect, " flavor")
+		}
+		// ocserv compares the bytes of the request line, so nothing is escaped here.
+		if strings.ContainsFunc(options.CamouflageSecret, func(character rune) bool { return character <= ' ' || character == 0x7f }) {
+			return E.New("camouflage secret contains an invalid protocol character")
 		}
 	}
 	if options.Mobile != nil {

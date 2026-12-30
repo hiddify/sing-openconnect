@@ -27,6 +27,7 @@ type clientNetwork struct {
 	selectedClientCertificate []byte
 	httpTransport             *http.Transport
 	oidcToken                 string
+	camouflage                *camouflage
 }
 
 func newClientNetwork(options ClientOptions) (*clientNetwork, error) {

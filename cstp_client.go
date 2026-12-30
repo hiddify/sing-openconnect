@@ -137,6 +137,10 @@ func connectCSTP(ctx context.Context, profile *anyConnectProfile, session *anyCo
 	if statusCode == http.StatusUnauthorized || statusCode == http.StatusForbidden {
 		return nil, ErrSessionRejected
 	}
+	if statusCode == http.StatusMethodNotAllowed && profile.network.camouflage != nil {
+		// a camouflaged ocserv answers a cookie it does not accept as a web server would answer CONNECT
+		return nil, ErrSessionRejected
+	}
 	if statusCode != http.StatusOK {
 		reason := headers.Get("X-Reason")
 		var rejection error

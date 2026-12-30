@@ -30,8 +30,11 @@ func parseServerURL(server string) (*url.URL, error) {
 
 func (n *clientNetwork) newHTTPClient(transport *http.Transport, jar http.CookieJar) *http.Client {
 	var roundTripper http.RoundTripper = transport
+	if n.camouflage != nil {
+		roundTripper = &camouflageRoundTripper{base: transport, camouflage: n.camouflage}
+	}
 	if n.oidcToken != "" {
-		roundTripper = &oidcBearerRoundTripper{base: transport, token: n.oidcToken}
+		roundTripper = &oidcBearerRoundTripper{base: roundTripper, token: n.oidcToken}
 	}
 	return &http.Client{
 		Transport: roundTripper,
