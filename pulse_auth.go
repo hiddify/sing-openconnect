@@ -933,24 +933,28 @@ func (s *pulseSessionState) rejectCookie() {
 	s.access.Unlock()
 }
 
+func (s *pulseSessionState) closeIdleConnection() error {
+	s.access.Lock()
+	connection := s.liveConnection
+	s.liveConnection = nil
+	s.access.Unlock()
+	if connection != nil {
+		if err := connection.Close(); err != nil && !E.IsClosed(err) {
+			return E.Cause(err, "close unused Pulse live connection")
+		}
+	}
+	return nil
+}
+
 func (s *pulseSessionState) Close() error {
 	s.closeOnce.Do(func() {
 		s.access.Lock()
 		activeSession := s.activeSession
-		liveConnection := s.liveConnection
-		s.liveConnection = nil
 		s.access.Unlock()
 		if activeSession != nil {
 			s.closeErr = activeSession.Close()
 		}
-		if liveConnection != nil {
-			closeErr := liveConnection.Close()
-			if closeErr != nil && !E.IsClosed(closeErr) {
-				s.closeErr = E.Append(s.closeErr, closeErr, func(cause error) error {
-					return E.Cause(cause, "close unused Pulse live connection")
-				})
-			}
-		}
+		s.closeErr = E.Errors(s.closeErr, s.closeIdleConnection())
 		s.access.Lock()
 		gracefulBye := s.gracefulBye
 		s.access.Unlock()

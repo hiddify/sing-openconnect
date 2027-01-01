@@ -75,30 +75,59 @@ func classifyClientSessionError(err error) clientSessionErrorClass {
 
 func (c *Client) runSupervisor(ctx context.Context) {
 	defer close(c.supervisorDone)
-	c.finishSupervisor(c.maintainTunnel(ctx))
+	c.finishSupervisor(nil, c.maintainTunnel(ctx))
 }
 
 func (c *Client) maintainTunnel(ctx context.Context) error {
 	var state obtainedSession
 	defer func() { _ = closeObtainedSession(state) }()
 	var established, rekey, reconnecting bool
-	var remaining time.Duration
-	backoff := clientReconnectInitialBackoff
-	for c.waitResumed(ctx) {
+	var remaining, backoff time.Duration
+	var activeContext, tunnelContext context.Context
+	for ctx.Err() == nil {
+		c.lifecycleAccess.Lock()
+		if activeContext != nil && activeContext.Err() != nil {
+			c.lifecycleAccess.Unlock()
+			c.network.httpTransport.CloseIdleConnections()
+			if idle, loaded := state.(interface{ closeIdleConnection() error }); loaded {
+				_ = idle.closeIdleConnection()
+			}
+			activeContext = nil
+			continue
+		}
+		if resumed := c.resumed; resumed != nil {
+			c.lifecycleAccess.Unlock()
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-resumed:
+			}
+			continue
+		}
+		if activeContext == nil {
+			activeContext, c.cancelActive = context.WithCancelCause(ctx)
+		}
+		if tunnelContext == nil || tunnelContext.Err() != nil {
+			tunnelContext, c.cancelTunnel = context.WithCancelCause(activeContext)
+			backoff = clientReconnectInitialBackoff
+		}
+		c.lifecycleAccess.Unlock()
 		var err error
 		var published bool
 		if state == nil {
 			c.network.resetTLSClientCertificate()
-			state, err = c.auth.obtainSession(ctx, c.frontend)
-		}
-		if err == nil {
+			state, err = c.auth.obtainSession(activeContext, c.frontend)
+			if err == nil {
+				continue
+			}
+		} else {
 			reason := TunnelConfigurationEventInitial
 			if rekey {
 				reason = TunnelConfigurationEventRekey
 			} else if established {
 				reason = TunnelConfigurationEventReestablishment
 			}
-			published, err = c.runTunnel(ctx, state, reason)
+			published, err = c.runTunnel(tunnelContext, state, reason)
 		}
 		if ctx.Err() != nil {
 			return nil
@@ -106,18 +135,22 @@ func (c *Client) maintainTunnel(ctx context.Context) error {
 		if published {
 			established = true
 			rekey = false
-			reconnecting = false
+			reconnecting = !errors.Is(context.Cause(tunnelContext), ErrClientSuspended)
+			remaining = c.reconnectTimeout
 			backoff = clientReconnectInitialBackoff
-			if errors.Is(err, ErrClientSuspended) || c.isSuspended() {
-				continue
-			}
+		}
+		if activeContext.Err() != nil {
+			continue
 		}
 		if state != nil && errors.Is(err, ErrSessionRejected) {
 			_ = state.Close()
 			state = nil
 			rekey = false
+		} else if state != nil && tunnelContext.Err() != nil {
+			continue
 		} else if _, requested := E.Cast[*sessionRekeyError](err); state != nil && requested {
 			rekey = true
+			reconnecting = false
 			backoff = clientReconnectInitialBackoff
 			continue
 		} else if c.auth.handleRetry(err) && state != nil {
@@ -129,9 +162,10 @@ func (c *Client) maintainTunnel(ctx context.Context) error {
 		} else if classifyClientSessionError(err) == clientSessionErrorTerminal {
 			return err
 		}
+		if !c.recordFailure(tunnelContext, err) {
+			continue
+		}
 		if published {
-			reconnecting = true
-			remaining = c.reconnectTimeout
 			if c.logger != nil {
 				c.logger.DebugContext(ctx, "tunnel ended, retrying immediately: ", err)
 			}
@@ -143,17 +177,19 @@ func (c *Client) maintainTunnel(ctx context.Context) error {
 				return ErrReconnectTimeout
 			}
 			wait = min(wait, remaining)
-			remaining -= wait
 		}
 		if c.logger != nil {
 			c.logger.DebugContext(ctx, "session setup failed, retrying in ", wait, ": ", err)
 		}
+		started := time.Now()
 		select {
-		case <-ctx.Done():
-			return nil
+		case <-tunnelContext.Done():
 		case <-time.After(wait):
+			backoff = nextClientReconnectBackoff(backoff)
 		}
-		backoff = nextClientReconnectBackoff(backoff)
+		if reconnecting {
+			remaining -= min(wait, time.Since(started))
+		}
 	}
 	return nil
 }
@@ -196,9 +232,10 @@ func (c *Client) runTunnel(ctx context.Context, state obtainedSession, reason Tu
 	published = !c.closed && c.terminalError == nil && ctx.Err() == nil && output.publish(reason, configuration)
 	if published {
 		c.output = output
+		c.lastError = nil
+		output.configured = c.tunnel.onConfiguration == nil
 		c.signalStateChangedLocked()
 	}
-	suspended := c.resumed != nil
 	c.lifecycleAccess.Unlock()
 	if published && c.logger != nil {
 		if reason == TunnelConfigurationEventInitial {
@@ -207,12 +244,9 @@ func (c *Client) runTunnel(ctx context.Context, state obtainedSession, reason Tu
 			c.logger.InfoContext(ctx, c.flavor, " tunnel re-established using ", c.ActiveTransport())
 		}
 	}
-	if suspended {
-		session.Fail(ErrClientSuspended)
-	}
 	select {
-	case <-ctx.Done():
-		return published, ctx.Err()
+	case <-c.ctx.Done():
+		return published, c.ctx.Err()
 	case err = <-session.Done():
 		return published, err
 	}
@@ -232,15 +266,28 @@ func nextClientReconnectBackoff(backoff time.Duration) time.Duration {
 func (c *Client) readySession() clientSession {
 	c.lifecycleAccess.Lock()
 	defer c.lifecycleAccess.Unlock()
-	if c.closed || c.terminalError != nil || c.output == nil || !c.currentSession.Ready() {
+	if !c.readyLocked() {
 		return nil
 	}
 	return c.currentSession
 }
 
-func (c *Client) finishSupervisor(err error) {
+func (c *Client) readyLocked() bool {
+	return !c.closed && c.terminalError == nil && c.output != nil && c.output.configured && c.currentSession.Ready()
+}
+
+func (c *Client) completeConfiguration(output *sessionOutput) {
 	c.lifecycleAccess.Lock()
-	if c.closed || c.terminalError != nil {
+	defer c.lifecycleAccess.Unlock()
+	if c.output == output && !output.configured {
+		output.configured = true
+		c.signalStateChangedLocked()
+	}
+}
+
+func (c *Client) finishSupervisor(output *sessionOutput, err error) {
+	c.lifecycleAccess.Lock()
+	if c.closed || c.terminalError != nil || output != nil && c.output != output {
 		c.lifecycleAccess.Unlock()
 		return
 	}
@@ -257,27 +304,15 @@ func (c *Client) finishSupervisor(err error) {
 	}
 }
 
-func (c *Client) isSuspended() bool {
+func (c *Client) recordFailure(ctx context.Context, err error) bool {
 	c.lifecycleAccess.Lock()
 	defer c.lifecycleAccess.Unlock()
-	return c.resumed != nil
-}
-
-func (c *Client) waitResumed(ctx context.Context) bool {
-	for ctx.Err() == nil {
-		c.lifecycleAccess.Lock()
-		resumed := c.resumed
-		c.lifecycleAccess.Unlock()
-		if resumed == nil {
-			return true
-		}
-		select {
-		case <-ctx.Done():
-			return false
-		case <-resumed:
-		}
+	if ctx.Err() != nil {
+		return false
 	}
-	return false
+	c.lastError = err
+	c.signalStateChangedLocked()
+	return true
 }
 
 func (c *Client) signalStateChangedLocked() {

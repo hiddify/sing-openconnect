@@ -227,6 +227,10 @@ func (c *authChallenges) wait(ctx context.Context, challenge AuthChallenge, clos
 	}
 	pending.challenge.ID = strconv.FormatUint(authChallengeIdentifier.Add(1), 10)
 	c.access.Lock()
+	if err := ctx.Err(); err != nil {
+		c.access.Unlock()
+		return AuthResponse{}, err
+	}
 	c.setPendingLocked(pending)
 	c.access.Unlock()
 	select {

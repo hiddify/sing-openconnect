@@ -76,9 +76,7 @@ type f5SessionState struct {
 	previousIPv6             netip.Prefix
 	hasPreviousAddresses     bool
 	skipInitialDTLS          bool
-	configurationOnce        sync.Once
 	configuration            *f5TunnelConfiguration
-	configurationErr         error
 	activeSession            *pppSession
 	closeOnce                sync.Once
 	closeErr                 error

@@ -71,27 +71,18 @@ func (n *fortinetXMLNode) UnmarshalXML(decoder *xml.Decoder, start xml.StartElem
 }
 
 func (s *fortinetSessionState) loadConfiguration(ctx context.Context) (*fortinetTunnelConfiguration, error) {
-	s.configurationOnce.Do(func() {
-		snapshot := s.snapshot()
-		configuration, cookie, configurationErr := s.frontend.fetchTunnelConfiguration(ctx, snapshot)
-		if configurationErr != nil && classifyClientSessionError(configurationErr) != clientSessionErrorTerminal {
-			configurationErr = E.Errors(ErrSessionRejected, configurationErr)
-		}
-		if configurationErr == nil && configuration != nil {
-			s.access.Lock()
-			s.svpnCookie = cookie
-			s.access.Unlock()
-		}
-		s.configuration = configuration
-		s.configurationErr = configurationErr
-	})
-	if s.configurationErr != nil {
-		return nil, s.configurationErr
+	if s.configuration != nil {
+		return s.configuration, nil
 	}
-	if s.configuration == nil {
-		return nil, markTerminal(E.New("configuration fetch returned no configuration"))
+	configuration, cookie, err := s.frontend.fetchTunnelConfiguration(ctx, s.snapshot())
+	if err != nil {
+		return nil, err
 	}
-	return s.configuration, nil
+	s.access.Lock()
+	s.svpnCookie = cookie
+	s.configuration = configuration
+	s.access.Unlock()
+	return configuration, nil
 }
 
 func (f *fortinetFrontend) fetchTunnelConfiguration(

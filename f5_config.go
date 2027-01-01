@@ -60,26 +60,15 @@ type f5OptionsField struct {
 }
 
 func (s *f5SessionState) loadConfiguration(ctx context.Context) (*f5TunnelConfiguration, error) {
-	s.configurationOnce.Do(func() {
-		snapshot := s.snapshot()
-		if !snapshot.authenticationExpiration.IsZero() && !time.Now().Before(snapshot.authenticationExpiration) {
-			s.configurationErr = ErrSessionRejected
-			return
-		}
-		configuration, configurationErr := s.frontend.fetchTunnelConfiguration(ctx, snapshot)
-		if configurationErr != nil && classifyClientSessionError(configurationErr) != clientSessionErrorTerminal {
-			configurationErr = E.Errors(ErrSessionRejected, configurationErr)
-		}
-		s.configuration = configuration
-		s.configurationErr = configurationErr
-	})
-	if s.configurationErr != nil {
-		return nil, s.configurationErr
+	if s.configuration != nil {
+		return s.configuration, nil
 	}
-	if s.configuration == nil {
-		return nil, markTerminal(E.New("configuration fetch returned no configuration"))
+	configuration, err := s.frontend.fetchTunnelConfiguration(ctx, s.snapshot())
+	if err != nil {
+		return nil, err
 	}
-	return s.configuration, nil
+	s.configuration = configuration
+	return configuration, nil
 }
 
 func (f *f5Frontend) fetchTunnelConfiguration(

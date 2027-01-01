@@ -27,15 +27,21 @@ type tunnelPublisher struct {
 	ipv6Disabled     bool
 	onConfiguration  func(TunnelConfigurationEvent) error
 	wake             *sync.Cond
-	events           []TunnelConfigurationEvent
+	events           []publishedConfiguration
 	closed           bool
 }
 
+type publishedConfiguration struct {
+	output *sessionOutput
+	event  TunnelConfigurationEvent
+}
+
 type sessionOutput struct {
-	publisher *tunnelPublisher
-	incoming  chan *buf.Buffer
-	published bool
-	pending   *TunnelConfiguration
+	publisher  *tunnelPublisher
+	incoming   chan *buf.Buffer
+	published  bool
+	pending    *TunnelConfiguration
+	configured bool
 }
 
 func newTunnelPublisher(options ClientOptions) *tunnelPublisher {
@@ -131,7 +137,7 @@ func (o *sessionOutput) publish(reason TunnelConfigurationEventReason, configura
 		o.pending = nil
 	}
 	o.published = true
-	p.configureLocked(reason, configuration)
+	p.configureLocked(o, reason, configuration)
 	return true
 }
 
@@ -146,22 +152,22 @@ func (o *sessionOutput) updateConfiguration(reason TunnelConfigurationEventReaso
 		o.pending = &configuration
 		return
 	}
-	p.configureLocked(reason, configuration)
+	p.configureLocked(o, reason, configuration)
 }
 
-func (p *tunnelPublisher) configureLocked(reason TunnelConfigurationEventReason, configuration TunnelConfiguration) {
+func (p *tunnelPublisher) configureLocked(output *sessionOutput, reason TunnelConfigurationEventReason, configuration TunnelConfiguration) {
 	p.configuration = normalizeTunnelConfiguration(configuration, p.ipv6Disabled)
 	if p.onConfiguration == nil {
 		return
 	}
-	p.events = append(p.events, TunnelConfigurationEvent{
+	p.events = append(p.events, publishedConfiguration{output, TunnelConfigurationEvent{
 		Reason:        reason,
 		Configuration: p.configuration,
-	})
+	}})
 	p.wake.Signal()
 }
 
-func (p *tunnelPublisher) dispatch(fail func(error)) {
+func (p *tunnelPublisher) dispatch(complete func(*sessionOutput), fail func(*sessionOutput, error)) {
 	for {
 		p.access.Lock()
 		for len(p.events) == 0 && !p.closed {
@@ -171,15 +177,20 @@ func (p *tunnelPublisher) dispatch(fail func(error)) {
 			p.access.Unlock()
 			return
 		}
-		event := p.events[0]
-		p.events[0] = TunnelConfigurationEvent{}
+		output, event := p.events[0].output, p.events[0].event
+		p.events[0] = publishedConfiguration{}
 		p.events = p.events[1:]
+		current := p.active == output
 		p.access.Unlock()
+		if !current {
+			continue
+		}
 		event.Configuration = cloneTunnelConfiguration(event.Configuration)
 		if err := p.onConfiguration(event); err != nil {
-			fail(E.Errors(errTunnelConfiguration, E.Cause(err, "apply openconnect tunnel configuration")))
-			return
+			fail(output, E.Errors(errTunnelConfiguration, E.Cause(err, "apply openconnect tunnel configuration")))
+			continue
 		}
+		complete(output)
 	}
 }
 

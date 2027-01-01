@@ -61,8 +61,8 @@ func (s *pulseSession) Start() error {
 		return ErrClientClosed
 	}
 	s.started = true
-	s.access.Unlock()
 	connection, err := s.state.takeLiveConnection(s)
+	s.access.Unlock()
 	if err != nil {
 		s.terminate(err)
 		return err
@@ -74,6 +74,14 @@ func (s *pulseSession) Start() error {
 			return err
 		}
 	}
+	s.access.Lock()
+	if s.closed {
+		s.access.Unlock()
+		_ = connection.Close()
+		return ErrClientClosed
+	}
+	s.connection = connection
+	s.access.Unlock()
 	snapshot := s.state.snapshot()
 	configuration, err := readPulseConfiguration(
 		s.ctx,
@@ -85,18 +93,15 @@ func (s *pulseSession) Start() error {
 	)
 	clear(snapshot.cookie)
 	if err != nil {
-		_ = connection.Close()
 		s.terminate(err)
 		return err
 	}
 	s.access.Lock()
 	if s.closed {
 		s.access.Unlock()
-		_ = connection.Close()
 		destroyPulseConfiguration(configuration)
 		return ErrClientClosed
 	}
-	s.connection = connection
 	s.configuration = configuration
 	s.ready.Store(true)
 	s.waitGroup.Add(1)
@@ -399,7 +404,7 @@ func (s *pulseSession) Close() error {
 		connection := s.connection
 		terminalErr := s.terminalErr
 		s.access.RUnlock()
-		if connection != nil && terminalErr == nil {
+		if connection != nil && terminalErr == nil && s.ready.Load() {
 			err := connection.writeFrame(pulseVendorJuniper, 0x89, nil)
 			if err == nil {
 				s.state.recordGracefulBye()

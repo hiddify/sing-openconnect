@@ -69,9 +69,7 @@ type fortinetSessionState struct {
 	peer                 pinnedPeer
 	jar                  http.CookieJar
 	svpnCookie           string
-	configurationOnce    sync.Once
 	configuration        *fortinetTunnelConfiguration
-	configurationErr     error
 	activeSession        *pppSession
 	previousIPv4         netip.Prefix
 	previousIPv6         netip.Prefix

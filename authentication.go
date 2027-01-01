@@ -53,10 +53,12 @@ func (a *clientAuthentication) obtainSession(ctx context.Context, frontend flavo
 	if a.token != nil {
 		attempt.tokenMode = a.token.Mode
 	}
-	a.cookie = ""
 	continuation := frontend.BeginAuthentication(attempt)
 	closeContinuation := sync.OnceValue(continuation.Close)
 	defer func() {
+		if err == nil || ctx.Err() == nil {
+			a.cookie = ""
+		}
 		if err != nil {
 			err = E.Append(err, closeContinuation(), func(cause error) error {
 				return E.Cause(cause, "close openconnect authentication continuation")

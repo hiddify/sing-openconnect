@@ -23,6 +23,8 @@ const (
 	minimumConfiguredMTU            = header.IPv4MinimumProcessableDatagramSize
 )
 
+var errSessionRestartRequested = E.New("session restart requested")
+
 type Client struct {
 	ctx              context.Context
 	logger           logger.ContextLogger
@@ -38,7 +40,10 @@ type Client struct {
 	started          bool
 	closed           bool
 	resumed          chan struct{}
+	cancelActive     context.CancelCauseFunc
+	cancelTunnel     context.CancelCauseFunc
 	terminalError    error
+	lastError        error
 	currentSession   clientSession
 	output           *sessionOutput
 	stateChanged     chan struct{}
@@ -297,19 +302,56 @@ func (c *Client) Start() error {
 	c.started = true
 	c.lifecycleAccess.Unlock()
 	if c.tunnel.onConfiguration != nil {
-		go c.tunnel.dispatch(c.finishSupervisor)
+		go c.tunnel.dispatch(c.completeConfiguration, c.finishSupervisor)
 	}
 	go c.runSupervisor(supervisorContext)
 	return nil
 }
 
+type ClientStatus struct {
+	// Ready reports that a tunnel is established and its configuration was handled by OnTunnelConfiguration.
+	Ready bool
+	// Suspended reports that the client is idle until Resume is called.
+	Suspended     bool
+	TerminalError error
+	// LastError is why the latest attempt failed or the tunnel ended, until another tunnel is established.
+	LastError error
+}
+
+func (c *Client) Status() ClientStatus {
+	c.lifecycleAccess.Lock()
+	defer c.lifecycleAccess.Unlock()
+	status := ClientStatus{
+		Ready:         c.readyLocked(),
+		Suspended:     c.resumed != nil,
+		TerminalError: c.terminalError,
+		LastError:     c.lastError,
+	}
+	if c.closed && status.TerminalError == nil {
+		status.TerminalError = ErrClientClosed
+	}
+	return status
+}
+
+// StatusUpdated must be called before Status, so that no change between the two is missed.
+func (c *Client) StatusUpdated() <-chan struct{} {
+	c.lifecycleAccess.Lock()
+	defer c.lifecycleAccess.Unlock()
+	return c.stateChanged
+}
+
 func (c *Client) RestartSession() {
 	c.lifecycleAccess.Lock()
+	if c.cancelTunnel != nil {
+		c.cancelTunnel(errSessionRestartRequested)
+	}
 	session := c.currentSession
+	c.lastError = nil
+	c.signalStateChangedLocked()
 	c.lifecycleAccess.Unlock()
 	c.network.httpTransport.CloseIdleConnections()
 	if session != nil {
-		session.Fail(E.New("session restart requested"))
+		session.Fail(errSessionRestartRequested)
 	}
 }
 
@@ -320,12 +362,22 @@ func (c *Client) Suspend() {
 		return
 	}
 	c.resumed = make(chan struct{})
-	var session clientSession
-	if c.output != nil {
-		session = c.currentSession
+	if c.cancelActive != nil {
+		c.cancelActive(ErrClientSuspended)
 	}
+	challenges := &c.auth.challenges
+	challenges.access.Lock()
+	if challenges.pending != nil {
+		challenges.setPendingLocked(nil)
+	}
+	challenges.access.Unlock()
+	if c.output != nil {
+		c.output.stop()
+		c.output = nil
+	}
+	session := c.currentSession
+	c.signalStateChangedLocked()
 	c.lifecycleAccess.Unlock()
-	c.network.httpTransport.CloseIdleConnections()
 	if session != nil {
 		session.Fail(ErrClientSuspended)
 	}
@@ -336,6 +388,8 @@ func (c *Client) Resume() {
 	if c.resumed != nil {
 		close(c.resumed)
 		c.resumed = nil
+		c.lastError = nil
+		c.signalStateChangedLocked()
 	}
 	c.lifecycleAccess.Unlock()
 }
@@ -347,13 +401,17 @@ func (c *Client) WaitReady(ctx context.Context) error {
 		stateChanged := c.stateChanged
 		terminalError := c.terminalError
 		closed := c.closed
-		ready := c.output != nil && c.currentSession.Ready()
+		suspended := c.resumed != nil
+		ready := c.readyLocked()
 		c.lifecycleAccess.Unlock()
 		if terminalError != nil {
 			return terminalError
 		}
 		if closed {
 			return ErrClientClosed
+		}
+		if suspended {
+			return ErrClientSuspended
 		}
 		if ready {
 			return nil
@@ -410,7 +468,7 @@ func (c *Client) readDataPacket(ctx context.Context) (*buf.Buffer, <-chan *buf.B
 		terminalError := c.terminalError
 		closed := c.closed
 		var incoming <-chan *buf.Buffer
-		if c.output != nil {
+		if c.output != nil && c.output.configured {
 			incoming = c.output.incoming
 		}
 		c.lifecycleAccess.Unlock()
